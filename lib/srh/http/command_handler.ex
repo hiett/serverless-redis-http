@@ -121,6 +121,10 @@ defmodule Srh.Http.CommandHandler do
                     |> Enum.map(&%{result: &1})
                   }
 
+                {:error, %Redix.ConnectionError{} = error} ->
+                  Client.destroy_workers(client_pid)
+                  decode_error(error, srh_id)
+
                 {:error, error} ->
                   decode_error(error, srh_id)
               end
@@ -130,7 +134,7 @@ defmodule Srh.Http.CommandHandler do
             # Fire back the result here, because the initial Multi was successful
             result
 
-          {:error, %{reason: :closed} = error} ->
+          {:error, %Redix.ConnectionError{} = error} ->
             # Ensure that this pool is killed, but still pass the error up the chain for the response
             Client.destroy_workers(client_pid)
             decode_error(error, srh_id)
@@ -154,7 +158,8 @@ defmodule Srh.Http.CommandHandler do
         {:error, error} ->
           [
             %{
-              error: error.message
+              # Redix.ConnectionError has no :message field, only Exception.message/1
+              error: Exception.message(error)
             }
             | responses
           ]
@@ -174,15 +179,13 @@ defmodule Srh.Http.CommandHandler do
        when is_number(max_connections) do
     case GenRegistry.lookup_or_start(Client, srh_id, [max_connections, connection_info]) do
       {:ok, pid} ->
-        # Run the command
-        case Client.find_worker(pid)
-             |> ClientWorker.redis_command(command_array) do
+        case run_command(pid, command_array) do
           {:ok, res} ->
             {:ok, %{result: res}}
 
-          # Jedix connection error
-          {:error, %{reason: :closed} = error} ->
-            # Ensure that this pool is killed, but still pass the error up the chain for the response
+          {:error, %Redix.ConnectionError{} = error} ->
+            # Closed, timed out or disconnected: kill the pool so the next request
+            # connects again, but still pass the error up the chain for the response
             Client.destroy_workers(pid)
             decode_error(error, srh_id)
 
@@ -195,12 +198,21 @@ defmodule Srh.Http.CommandHandler do
     end
   end
 
+  # The pool can be destroyed while this request picks a worker, which exits the call
+  defp run_command(client_pid, command_array) do
+    client_pid
+    |> Client.find_worker()
+    |> ClientWorker.redis_command(command_array)
+  catch
+    :exit, _ -> {:error, %Redix.ConnectionError{reason: :closed}}
+  end
+
   # Figure out if it's an actual Redis error or a Redix error
   defp decode_error(error, srh_id) do
     case error do
-      %{reason: :closed} ->
+      %Redix.ConnectionError{reason: reason} ->
         IO.puts(
-          "WARNING: SRH was unable to connect to the Redis server. Please make sure it is running, and the connection information is correct. SRH ID: #{srh_id}"
+          "WARNING: SRH was unable to connect to the Redis server. Please make sure it is running, and the connection information is correct. SRH ID: #{srh_id}. Reason: #{inspect(reason)}"
         )
 
         {
@@ -208,11 +220,11 @@ defmodule Srh.Http.CommandHandler do
           "SRH: Unable to connect to the Redis server. See SRH logs for more information."
         }
 
-      _ ->
+      %Redix.Error{message: message} ->
         {
           :redis_error,
           %{
-            error: error.message
+            error: message
           }
         }
     end

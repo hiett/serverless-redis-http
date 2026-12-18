@@ -18,7 +18,15 @@ defmodule Srh.Redis.ClientWorker do
   end
 
   def redis_command(worker, command_array) do
-    GenServer.call(worker, {:redis_command, command_array})
+    # The caller waits a little longer than Redix, so that it normally gets
+    # Redix's own {:error, %Redix.ConnectionError{reason: :timeout}}
+    GenServer.call(worker, {:redis_command, command_array}, command_timeout() + 1_000)
+  catch
+    # The worker is stuck behind earlier commands, or it was destroyed. Report a
+    # connection error, so the pool is rebuilt and the request gets an error
+    # response instead of crashing with an empty body.
+    :exit, {:timeout, _} -> {:error, %Redix.ConnectionError{reason: :timeout}}
+    :exit, _ -> {:error, %Redix.ConnectionError{reason: :closed}}
   end
 
   def destroy_redis(worker) do
@@ -27,7 +35,7 @@ defmodule Srh.Redis.ClientWorker do
 
   def handle_call({:redis_command, command_array}, _from, %{redix_pid: redix_pid} = state)
       when is_pid(redix_pid) do
-    case Redix.command(redix_pid, command_array) do
+    case Redix.command(redix_pid, command_array, timeout: command_timeout()) do
       {:ok, res} ->
         {:reply, {:ok, res}, state}
 
@@ -91,4 +99,7 @@ defmodule Srh.Redis.ClientWorker do
   def handle_info(_msg, state) do
     {:noreply, state}
   end
+
+  # Set from SRH_COMMAND_TIMEOUT_MS when the application starts
+  defp command_timeout(), do: Application.fetch_env!(:srh, :command_timeout)
 end
