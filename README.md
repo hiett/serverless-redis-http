@@ -145,3 +145,6 @@ Once you have created this, mount it to the docker container to the `/app/srh-co
 | SRH_MAX_CONNECTIONS | `3` | Only used if `SRH_MODE=env`. |
 | SRH_PORT | `80` | Configure the port SRH runs on. |
 | SRH_IPV6 | `false` | Set to `true` to enabled IPv6 support. |
+| SRH_COMMAND_TIMEOUT_MS | `5000` | How long a Redis command may take. When it times out, the request returns a connection error and the connection pool is rebuilt, so the next request connects again. |
+| SRH_TCP_KEEPALIVE_IDLE_SECONDS | `30` | Linux only. Idle time before TCP keepalive probes a Redis connection (then every 10 seconds, 3 probes). `0` keeps the system default, without keepalive. |
+| SRH_TCP_USER_TIMEOUT_MS | `15000` | Linux only. Closes a Redis connection when sent data or keepalive probes stay unacknowledged for this long, for example after a network path change that drops packets without closing the connection. Without it, Linux waits about 15 minutes. `0` keeps the system default. |

@@ -7,8 +7,7 @@ on:
       - 'Dockerfile'
       - 'mix.exs'
       - 'mix.lock'
-  schedule:
-    - cron: '0 12 * * *'
+      - '.github/workflows/test.yml'
   pull_request:
 
 env:
@@ -19,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SRH code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Build Dockerfile
         run: docker build -t hiett/serverless-redis-http:latest .
@@ -38,15 +37,21 @@ jobs:
     needs: build
     services:
       redis:
-        image: redis/redis-stack-server:7.2.0-v7
+        image: redis:8.12
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
+      # Pinned to a release: new @upstash/redis tests often cover Upstash-only features, which fail here
+      - name: Checkout @upstash/redis
+        uses: actions/checkout@v4
         with:
-          repository: upstash/upstash-redis
+          repository: upstash/redis-js
+          ref: '@upstash/redis@1.41.1'
 
-      - uses: oven-sh/setup-bun@v1
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
@@ -66,21 +71,48 @@ jobs:
       # we can run tests against it.
       - name: Run SRH container
         run: |
-          docker run -it -d -p 8080:80 --network ${{ job.container.network }} -e SRH_MODE=env -e SRH_TOKEN=${{ env.SRH_TOKEN }} -e SRH_CONNECTION_STRING="redis://redis:6379" hiett/serverless-redis-http:latest
+          docker run -d -p 8080:80 --network ${{ job.container.network }} -e SRH_MODE=env -e SRH_TOKEN=${{ env.SRH_TOKEN }} -e SRH_CONNECTION_STRING="redis://redis:6379" hiett/serverless-redis-http:latest
 
-      # The following tests fail because of bugs with Upstash's implementation of Redis, NOT because of our library
-      # So we remove them from the test suite
-      - name: Remove JSON tests
-        run: |
-          rm ./pkg/commands/json_get.test.ts
-          rm ./pkg/commands/json_mget.test.ts
-          rm ./pkg/commands/json_objlen.test.ts
-
-      - name: Install bun dependencies
-        run: bun install
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Run @upstash/redis Test Suite
-        run: bun run test
+        working-directory: packages/redis
         env:
           UPSTASH_REDIS_REST_URL: http://localhost:8080
           UPSTASH_REDIS_REST_TOKEN: ${{ env.SRH_TOKEN }}
+        run: |
+          # Features only Upstash provides: search, vector, Pub/Sub and read-your-writes
+          ignored_files=(
+            'pkg/commands/search/search.test.ts'
+            'pkg/commands/search/search-stream.test.ts'
+            'pkg/commands/vector/vector.test.ts'
+            'pkg/commands/vector_*.test.ts'
+            'pkg/commands/subscribe.test.ts'
+            'pkg/commands/psubscribe.test.ts'
+            'pkg/read-your-writes.test.ts'
+            # These fail because of bugs with Upstash's implementation of Redis, NOT because of our library
+            'pkg/commands/json_get.test.ts'
+            'pkg/commands/json_mget.test.ts'
+            'pkg/commands/json_objlen.test.ts'
+          )
+          # Tests that use Upstash-only features, or expect Upstash's answer where Redis answers differently
+          skipped_tests=(
+            'should create index, seed data, and query'           # search
+            'should create an index, add vectors, query and drop' # vector
+            'should expose the search namespace'
+            'should expose the vector namespace'
+            'use all the things'                                  # HEXPIREAT with a timestamp in milliseconds
+            'FCALL_RO allows a function that only reads'          # Redis requires the no-writes flag
+            'FCALL_RO rejects write functions'                    # Redis returns a different error message
+            'should not claim anything when count is 0'           # XAUTOCLAIM COUNT 0
+            'should return 0 items in PEL'                        # XINFO CONSUMERS after XREADGROUP NOACK
+            'returns cursor and keys with types'                  # SCAN WITHTYPE
+            'should handle same source and destination keys'      # COPY to the same key
+          )
+
+          args=()
+          for file in "${ignored_files[@]}"; do args+=(--path-ignore-patterns "$file"); done
+          skipped=$(IFS='|'; echo "${skipped_tests[*]}")
+
+          bun test ./pkg --timeout 20000 "${args[@]}" --test-name-pattern "^(?!.*($skipped))"
