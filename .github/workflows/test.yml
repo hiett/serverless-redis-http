@@ -8,8 +8,6 @@ on:
       - 'mix.exs'
       - 'mix.lock'
       - '.github/workflows/test.yml'
-  schedule:
-    - cron: '0 12 * * *'
   pull_request:
 
 env:
